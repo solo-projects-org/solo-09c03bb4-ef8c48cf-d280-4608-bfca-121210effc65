@@ -2,8 +2,8 @@
 """Runnable demo against the service started by docker compose.
 
 Creates a trial with L=3, writes 90 minutes of synthetic steam/moisture
-readings, marks one steam minute missing, then prints the analysis summary.
-Standard library only.
+readings, marks one steam minute missing (标缺), backfills it (补回), then
+prints the analysis summary.  Standard library only.
 
     python3 examples/demo.py [base_url]
 """
@@ -97,6 +97,18 @@ def main() -> None:
     )
     print(
         f"marked steam {minute_stamp(gap)} missing; sample count:",
+        body["sample_count"],
+    )
+
+    # Backfill the very minute just marked missing; the samples that needed it
+    # come back and the summary returns to the pre-gap numbers.
+    status, body = call(
+        "PUT",
+        f"/trials/{TRIAL}/readings",
+        {"steam_flow": [steam[MAX_LAG + gap]]},
+    )
+    print(
+        f"backfilled steam {minute_stamp(gap)}; sample count:",
         body["sample_count"],
     )
 

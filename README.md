@@ -7,9 +7,11 @@ FastAPI + SQLite 服务，用于单场试车（一次建档 = 一个 `trial_id`�
 - **建档**：`POST /trials` 设置最大滞后 `max_lag`（1～30 分钟）。
 - **读数**：`PUT /trials/{id}/readings` 一次可提交两路分钟读数，同一请求既是补录、改值，也是标缺测（`missing: true`）。
 - **配对规则**：含水率时刻 `t` 只有在其自身及前 `1..L` 分钟的蒸汽流量都齐全时入样；同一批样本用于所有滞后档，因此各档共用同一个样本数。
+- **共享蒸汽明细**：蒸汽值按 `(场次, 分钟)` 只存一份（`steam_entries`），重叠的滞后窗口共用；样本表 `sample_points` 只存含水率分钟的定长配对记录，占用与滞后档数无关。蒸汽明细带引用计数，只要还有样本用到就保留，最后一个用它的样本退出时回收；原始读数照常留存。
 - **分析**：`GET /trials/{id}/analysis` 只读摘要表，返回共用样本数和每档 Pearson 系数；样本数 < 2 或任一列为常量时该档为 `null`。
-- **增量回读**：补录 / 改值 / 标缺测时，只回读受改动分钟前后各一小时（`[t-1h, t+1h]`）的原始记录（多分钟改动取窗口并集），据此刷新受影响的入样点，再重算摘要。
-- **原子生效**：读数和摘要在同一事务内写入；任何步骤失败整体回滚，接口返回 500，库中保留改前的读数和摘要。
+- **增量回读**：补录 / 改值 / 标缺测按整批处理，只回读受改动分钟前后各一小时（`[t-1h, t+1h]`）的原始记录（多分钟改动取窗口并集），只调整受影响的样本及其蒸汽明细，入样以这一批改完的读数为准，再重算摘要。
+- **原子生效**：读数、入样明细和摘要在同一事务内写入；任何步骤失败整体回滚，接口返回 500，库中保留改前的读数、明细和摘要。
+- **旧卷升级**：v1 版数据文件（样本行内嵌蒸汽 JSON）打开时自动在同一事务内升级为共享明细布局；升级失败整体回滚，旧数据原样保留。
 
 ## 接口
 
@@ -61,11 +63,11 @@ docker compose up --build -d
 curl -s http://127.0.0.1:8000/health
 ```
 
-数据库文件保存在命名卷 `trial-data` 中（容器内 `/data/trial.db`），可用 `DB_PATH` 覆盖。
+数据库文件保存在命名卷 `trial-data` 中（容器内 `/data/trial.db`），可用 `DB_PATH` 覆盖。旧版数据卷直接挂载即可，首次打开自动升级。
 
 ## 试跑请求
 
-`examples/demo.py` 只用标准库：建一个 `L=3` 的场次，回填 90 分钟两路读数，再把某分钟蒸汽标缺测，最后打印分析结果。
+`examples/demo.py` 只用标准库：建一个 `L=3` 的场次，回填 90 分钟两路读数，把某分钟蒸汽标缺测，再原值补回，最后打印分析结果。
 
 ```bash
 python3 examples/demo.py                      # 默认 http://127.0.0.1:8000
@@ -94,8 +96,44 @@ curl -s -X PUT localhost:8000/trials/curl-1/readings \
     ]
   }'
 
+# 标缺：把 08:02 的蒸汽读数标记为缺测（样本数随之下降）
+curl -s -X PUT localhost:8000/trials/curl-1/readings \
+  -H 'Content-Type: application/json' \
+  -d '{"steam_flow":[{"minute":"2026-01-01T08:02:00Z","missing":true}]}'
+
+# 补回：同一分钟重新赋值（样本数恢复，摘要回到补回后的口径）
+curl -s -X PUT localhost:8000/trials/curl-1/readings \
+  -H 'Content-Type: application/json' \
+  -d '{"steam_flow":[{"minute":"2026-01-01T08:02:00Z","value":12.0}]}'
+
 curl -s localhost:8000/trials/curl-1/analysis
 ```
+
+## 存储布局与实测
+
+派生态两张表：
+
+- `steam_entries(trial_id, minute, value, refs)`：同场同分钟的蒸汽值只存一份，`refs` 记录引用它的样本数，归零即回收。
+- `sample_points(trial_id, minute, moisture)`：定长配对记录，蒸汽部分按分钟区间 `t-L..t` 关联 `steam_entries`，占用与档数无关。
+
+`examples/storage_benchmark.py` 用同一段连续读数（蒸汽值各不相同、`max_lag=30`、1440 分钟）分别按优化前（v1，样本行内嵌 31 个蒸汽值的 JSON）和优化后（v2）建库，核对摘要一致后对比明细及索引占用：
+
+```bash
+python3 examples/storage_benchmark.py          # 默认 1440 分钟
+```
+
+实测（SQLite 3.40，VACUUM 后按 dbstat 统计）：
+
+| 对象 | 优化前 (v1) | 优化后 (v2) |
+| --- | ---: | ---: |
+| 配对记录行数 | 1,440 | 1,440 |
+| 蒸汽值副本总数 | 44,640 | 1,470 |
+| sample_points 表+索引 | 602,112 B | 77,824 B |
+| steam_entries 表+索引 | — | 81,920 B |
+| 派生态合计（明细+索引） | 602,112 B | 159,744 B |
+| 数据库文件总字节 | 1,142,784 B | 700,416 B |
+
+派生态占用降为约 1/3.8；同一蒸汽读数从最多 31 份降为 1 份。
 
 ## 本地测试（不依赖 Docker）
 

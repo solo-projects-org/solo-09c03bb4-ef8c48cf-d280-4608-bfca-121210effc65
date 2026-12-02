@@ -12,17 +12,27 @@ so every lag uses exactly the same set of moisture minutes: the shared sample
 count.  A reading that is marked missing counts as absent, exactly like a
 minute with no record.
 
+Derived-state layout
+--------------------
+A sample is stored as a fixed-size ``sample_points`` row (moisture minute +
+value); its steam window lives in ``steam_entries``, one shared row per steam
+minute with a reference count of the samples using it.  Overlapping windows of
+a continuous run therefore keep a single copy of each steam reading instead of
+up to L+1.  When a sample leaves, its window's reference counts drop and any
+entry nobody uses is reclaimed; the raw reading itself is never touched.
+
 Mutation rule
 -------------
-Backfill, value change and mark-as-missing all go through ``apply_readings``.
-For every mutated minute ``t`` only the raw records in ``[t - 1h, t + 1h]`` are
-re-read (merged across a batch).  A steam reading at ``t`` can affect sample
-minutes ``t..t+L``; a moisture reading only affects its own minute.  With
-``L <= 30`` every raw minute those candidates need lies inside the one-hour
-neighbourhood, so no wider raw scan is required.  The derived ``sample_points``
-table is then refreshed for those candidates and the summary is recomputed from
-it.  All of this happens in one transaction: if anything fails, the previous
-readings and summary stay in force.
+Backfill, value change and mark-as-missing all go through ``apply_readings``
+and are applied as one batch.  For every mutated minute ``t`` only the raw
+records in ``[t - 1h, t + 1h]`` are re-read (merged across the batch).  A steam
+reading at ``t`` can affect sample minutes ``t..t+L``; a moisture reading only
+affects its own minute.  With ``L <= 30`` every raw minute those candidates
+need lies inside the one-hour neighbourhood, so no wider raw scan is required.
+Only those candidate samples and their steam entries are adjusted, sampling
+uses the batch's freshly written readings, and the summary is recomputed from
+the derived tables.  All of this happens in one transaction: if anything
+fails, the previous readings, sample details and summary stay in force.
 """
 
 from __future__ import annotations
@@ -33,10 +43,11 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Iterable, Sequence
 
 from .analytics import summarize
-from .db import MOISTURE, SERIES, STEAM, Store
+from .db import MOISTURE, SERIES, STEAM, Store, minute_epoch
 
 MINUTE_FMT = "%Y-%m-%dT%H:%M:00+00:00"
 NEIGHBOURHOOD = timedelta(hours=1)
+SECONDS_PER_MINUTE = 60
 
 
 class TrialNotFound(Exception):
@@ -112,68 +123,96 @@ def _read_neighbourhood_raw(
     conn,
     trial_id: str,
     minutes: set[datetime],
-) -> dict[str, dict[str, float | None]]:
-    raw: dict[str, dict[str, float | None]] = {STEAM: {}, MOISTURE: {}}
+) -> dict[str, dict[int, float | None]]:
+    """Raw records around the mutated minutes, keyed by minute epoch."""
+    raw: dict[str, dict[int, float | None]] = {STEAM: {}, MOISTURE: {}}
     for start, end in _merge_windows(minutes):
         chunk = store.read_raw_window(
             conn, trial_id, format_minute(start), format_minute(end)
         )
         for series in SERIES:
-            raw[series].update(chunk[series])
+            for key, value in chunk[series].items():
+                raw[series][minute_epoch(key)] = value
     return raw
 
 
 def _candidate_sample_minutes(
     mutations: dict[str, set[datetime]], max_lag: int
-) -> set[datetime]:
-    """Sample minutes whose completeness may have changed."""
-    candidates: set[datetime] = set()
+) -> set[int]:
+    """Sample minutes (epoch seconds) whose completeness may have changed."""
+    candidates: set[int] = set()
     for minute in mutations[MOISTURE]:
-        candidates.add(minute)
+        candidates.add(int(minute.timestamp()))
     for minute in mutations[STEAM]:
+        base = int(minute.timestamp())
         for offset in range(max_lag + 1):
-            candidates.add(minute + timedelta(minutes=offset))
+            candidates.add(base + SECONDS_PER_MINUTE * offset)
     return candidates
+
+
+def _lag_window(minute: int, max_lag: int) -> list[int]:
+    """Steam minute epochs a sample at ``minute`` pairs with."""
+    return [minute - SECONDS_PER_MINUTE * lag for lag in range(max_lag + 1)]
 
 
 def _rebuild_sample_points(
     store: Store,
     conn,
     trial_id: str,
-    raw: dict[str, dict[str, float | None]],
-    candidates: set[datetime],
+    raw: dict[str, dict[int, float | None]],
+    candidates: set[int],
     max_lag: int,
-    now: str,
 ) -> None:
+    """Refresh the derived state for the candidate sample minutes only.
+
+    Samples that leave release their steam references first and unused shared
+    copies are reclaimed; only then are the batch's new samples stored and
+    their references added, so a corrected steam value never lingers in a
+    shared entry.
+    """
     if not candidates:
         return
     ordered = sorted(candidates)
-    store.delete_sample_points(conn, trial_id, [format_minute(m) for m in ordered])
-    step = timedelta(minutes=1)
+    existing = store.list_sample_minutes(conn, trial_id, ordered)
+    if existing:
+        store.delete_sample_points(conn, trial_id, existing)
+        released = [
+            steam_minute
+            for minute in existing
+            for steam_minute in _lag_window(minute, max_lag)
+        ]
+        store.decref_steam_entries(conn, trial_id, released)
+        store.reclaim_steam_entries(conn, trial_id)
+    added: list[tuple[int, float]] = []
     for minute in ordered:
-        moisture = raw[MOISTURE].get(format_minute(minute))
+        moisture = raw[MOISTURE].get(minute)
         if moisture is None:  # absent record or explicitly missing
             continue
         steam_values: list[float] = []
-        complete = True
-        for lag in range(max_lag + 1):
-            steam = raw[STEAM].get(format_minute(minute - lag * step))
+        for steam_minute in _lag_window(minute, max_lag):
+            steam = raw[STEAM].get(steam_minute)
             if steam is None:
-                complete = False
                 break
             steam_values.append(steam)
-        if not complete:
-            continue
-        store.insert_sample_point(
-            conn, trial_id, format_minute(minute), moisture, steam_values, now
-        )
+        else:
+            store.insert_sample_point(conn, trial_id, minute, moisture)
+            added.extend(zip(_lag_window(minute, max_lag), steam_values))
+    if added:
+        store.incref_steam_entries(conn, trial_id, added)
 
 
 def _recompute_summary(
     store: Store, conn, trial_id: str, max_lag: int, now: str
 ) -> dict[str, Any]:
     rows = store.list_sample_points(conn, trial_id)
-    samples = [(row["moisture"], json.loads(row["steam_json"])) for row in rows]
+    steam = store.map_steam_entries(conn, trial_id)
+    samples = [
+        (
+            row["moisture"],
+            [steam[steam_minute] for steam_minute in _lag_window(row["minute"], max_lag)],
+        )
+        for row in rows
+    ]
     count, correlations = summarize(samples, max_lag)
     store.update_summary(conn, trial_id, count, correlations, now)
     return {
@@ -194,7 +233,8 @@ def apply_readings(
     """Apply a batch of backfills / edits / missing marks atomically.
 
     Raises ``TrialNotFound`` when the trial does not exist.  On any exception
-    the transaction rolls back, leaving both readings and summary untouched.
+    the transaction rolls back, leaving readings, sample details and summary
+    untouched.
     """
     now = _now()
     mutations: dict[str, set[datetime]] = {STEAM: set(), MOISTURE: set()}
@@ -222,7 +262,7 @@ def apply_readings(
         candidates = _candidate_sample_minutes(mutations, max_lag)
         all_minutes = mutations[STEAM] | mutations[MOISTURE]
         raw = _read_neighbourhood_raw(store, conn, trial_id, all_minutes)
-        _rebuild_sample_points(store, conn, trial_id, raw, candidates, max_lag, now)
+        _rebuild_sample_points(store, conn, trial_id, raw, candidates, max_lag)
         summary = _recompute_summary(store, conn, trial_id, max_lag, now)
 
     return {
