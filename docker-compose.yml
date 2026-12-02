@@ -1,0 +1,15 @@
+services:
+  trial-analysis:
+    build: .
+    image: trial-analysis:local
+    container_name: trial-analysis
+    ports:
+      - "8000:8000"
+    environment:
+      DB_PATH: /data/trial.db
+    volumes:
+      - trial-data:/data
+    restart: unless-stopped
+
+volumes:
+  trial-data:
